@@ -2,8 +2,7 @@ import datetime
 
 from analytics.entries import FuncEntry, ViewEntry
 from django.core.cache import cache
-from django.db.models import Count, F, Window
-from django.db.models.functions.window import RowNumber
+from django.db.models import Count
 from django.shortcuts import get_object_or_404
 from django.utils import timezone
 from django.utils.timezone import make_aware
@@ -14,8 +13,10 @@ from rest_framework.views import APIView
 
 from dining.api_wrapper import APIError, DiningAPIWrapper
 from dining.models import DiningMenu, Venue
-from dining.serializers import DiningMenuSerializer
+from dining.search import search_menus
+from dining.serializers import DiningMenuSerializer, DiningSearchSerializer
 from dining.utils.menu_view_cache import get_menu_view_cache, set_menu_view_cache
+from dining.utils.menus import latest_menus
 from pennmobile.analytics import LabsAnalytics
 from utils.cache import Cache
 
@@ -62,21 +63,7 @@ class Menus(generics.ListAPIView):
             end_date = start_date + datetime.timedelta(days=6)
             base = DiningMenu.objects.filter(date__gte=start_date, date__lte=end_date)
         # Only returns most recently loaded menus
-        latest = base.annotate(
-            rn=Window(
-                expression=RowNumber(),
-                partition_by=[
-                    F("venue_id"),
-                    F("date"),
-                    F("service"),
-                    F("start_time"),
-                    F("end_time"),
-                ],
-                order_by=[F("id").desc()],
-            )
-        ).filter(rn=1)
-
-        return latest
+        return latest_menus(base)
 
     def get(self, request, *args, **kwargs):
         try:
@@ -88,6 +75,17 @@ class Menus(generics.ListAPIView):
             return res
         except APIError as e:
             return Response({"error": str(e)}, status=400)
+
+
+class MenuSearch(APIView):
+    """Search meals serving now, at a supplied time, or on a selected date."""
+
+    def get(self, request):
+        # A plain dict keeps omitted boolean filters unspecified instead of false.
+        parameters = DiningSearchSerializer(data=request.query_params.dict())
+        parameters.is_valid(raise_exception=True)
+        menus = search_menus(parameters.validated_data)
+        return Response(DiningMenuSerializer(menus, many=True).data)
 
 
 class Preferences(APIView):

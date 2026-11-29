@@ -1,5 +1,6 @@
 from django.db import models
 from django.utils import timezone
+from pgvector.django import VectorField
 
 
 class Venue(models.Model):
@@ -11,11 +12,35 @@ class Venue(models.Model):
         return f"{self.name}-{str(self.venue_id)}"
 
 
+class DiningEmbedding(models.Model):
+    source_text = models.TextField()
+    text_hash = models.CharField(max_length=64)
+    model_name = models.CharField(max_length=255)
+    model_revision = models.CharField(max_length=40)
+    vector = VectorField(dimensions=384)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(
+                fields=("text_hash", "model_name", "model_revision"),
+                name="unique_dining_embedding_text_model",
+            )
+        ]
+
+
 class DiningItem(models.Model):
     item_id = models.IntegerField(primary_key=True)
     name = models.CharField(max_length=255)
     description = models.CharField(max_length=1000, blank=True)
     ingredients = models.CharField(max_length=1000, blank=True)  # comma separated list
+    embedding = models.ForeignKey(
+        DiningEmbedding,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="items",
+    )
     allergens = models.CharField(max_length=1000, blank=True)
     nutrition_info = models.CharField(max_length=1000, blank=True)  # json string.
     # Technically, postgres supports json fields but that involves local postgres

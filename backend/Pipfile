@@ -51,6 +51,8 @@ inflection = "*"
 firebase-admin = "*"
 drf-spectacular = "*"
 pytz = "*"
+pgvector = "==0.4.2"
+sentence-transformers = "==5.7.0"
 
 [requires]
 python_version = "3.11"

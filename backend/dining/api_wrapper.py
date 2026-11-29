@@ -6,11 +6,13 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 
 import requests
 from django.conf import settings
+from django.db import transaction
 from django.db.models import Count, Max
 from django.utils import timezone
 from django.utils.timezone import make_aware
 from requests.exceptions import ConnectionError, ConnectTimeout, ReadTimeout
 
+from dining.embeddings import item_embedding_text
 from dining.models import DiningItem, DiningMenu, DiningStation, Venue
 from utils.errors import APIError
 
@@ -267,9 +269,15 @@ class DiningAPIWrapper:
             ),
         )
 
+    @transaction.atomic
     def load_items(self, item_response):
         item_list = [self._build_dining_item(key, value) for key, value in item_response.items()]
-        # Ignore conflicts because possibility of duplicate items
+        existing = DiningItem.objects.select_for_update().in_bulk([item.pk for item in item_list])
+        for item in item_list:
+            previous = existing.get(int(item.pk))
+            if previous and item_embedding_text(previous) == item_embedding_text(item):
+                item.embedding_id = previous.embedding_id
+            # New or changed text keeps the default null link until generation.
         DiningItem.objects.bulk_create(
             item_list,
             update_conflicts=True,
