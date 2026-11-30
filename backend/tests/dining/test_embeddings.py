@@ -1,4 +1,5 @@
 import hashlib
+from datetime import datetime, timedelta
 from io import StringIO
 from unittest.mock import Mock, patch
 
@@ -6,7 +7,8 @@ import numpy as np
 from django.core.management import call_command
 from django.core.management.base import CommandError
 from django.db import IntegrityError, connection, transaction
-from django.test import TestCase
+from django.test import TestCase, override_settings
+from django.utils import timezone
 
 from dining.api_wrapper import DiningAPIWrapper
 from dining.embeddings import (
@@ -16,7 +18,7 @@ from dining.embeddings import (
     generate_item_embeddings,
     item_embedding_text,
 )
-from dining.models import DiningEmbedding, DiningItem
+from dining.models import DiningEmbedding, DiningItem, DiningMenu, DiningStation, Venue
 from dining.serializers import DiningItemSerializer
 
 
@@ -26,9 +28,20 @@ def fake_encode(texts, **kwargs):
     return vectors
 
 
+@override_settings(TIME_ZONE="America/New_York")
 class TestDiningEmbeddings(TestCase):
     def setUp(self):
-        self.item = DiningItem.objects.create(
+        # UTC has advanced to Nov 30, but Penn's local date is still Nov 29.
+        clock = patch(
+            "dining.embeddings.timezone.now",
+            return_value=datetime.fromisoformat("2026-11-30T02:00:00+00:00"),
+        )
+        clock.start()
+        self.addCleanup(clock.stop)
+        self.today = timezone.localdate()
+        self.venue = Venue.objects.create(venue_id=1, name="Hill", image_url="https://x.test/hill")
+        self.station = self.create_station(self.today)
+        self.item = self.create_item(
             item_id=1, name="Chicken", description="Grilled", ingredients="chicken, salt"
         )
         self.model = Mock()
@@ -37,13 +50,29 @@ class TestDiningEmbeddings(TestCase):
         self.load_model = loader.start()
         self.addCleanup(loader.stop)
 
+    def create_station(self, day):
+        start = timezone.make_aware(datetime.combine(day, datetime.min.time()))
+        menu = DiningMenu.objects.create(
+            venue=self.venue,
+            date=day,
+            start_time=start,
+            end_time=start + timedelta(hours=1),
+            service="Breakfast",
+        )
+        return DiningStation.objects.create(menu=menu, name="Station")
+
+    def create_item(self, **kwargs):
+        item = DiningItem.objects.create(**kwargs)
+        self.station.items.add(item)
+        return item
+
     def generate(self, **kwargs):
         result = generate_item_embeddings(**kwargs)
         self.item.refresh_from_db()
         return result
 
     def test_identical_normalized_text_shares_one_embedding(self):
-        other = DiningItem.objects.create(
+        other = self.create_item(
             item_id=2,
             name=" CHICKEN ",
             description="<p>Grilled</p>",
@@ -67,14 +96,14 @@ class TestDiningEmbeddings(TestCase):
             [embedding.source_text],
             batch_size=32,
             normalize_embeddings=True,
-            show_progress_bar=False,
+            show_progress_bar=True,
         )
 
     def test_same_name_with_different_description_or_ingredients_does_not_share(self):
-        DiningItem.objects.create(
+        self.create_item(
             item_id=2, name="Chicken", description="Roasted", ingredients=self.item.ingredients
         )
-        DiningItem.objects.create(
+        self.create_item(
             item_id=3,
             name="Chicken",
             description=self.item.description,
@@ -85,7 +114,7 @@ class TestDiningEmbeddings(TestCase):
 
     def test_rerun_and_new_duplicate_reuse_without_loading_model(self):
         self.generate()
-        DiningItem.objects.create(
+        self.create_item(
             item_id=2,
             name=self.item.name,
             description=self.item.description,
@@ -97,9 +126,15 @@ class TestDiningEmbeddings(TestCase):
         )
         self.load_model.assert_not_called()
         self.assertEqual(self.generate()["items_updated"], 0)
+        self.create_item(item_id=3, name="Rice")
+        self.model.encode.reset_mock()
+        self.assertEqual(
+            self.generate(), {"embeddings_created": 1, "embeddings_reused": 1, "items_updated": 1}
+        )
+        self.assertEqual(len(self.model.encode.call_args.args[0]), 1)
 
     def test_text_edit_creates_new_embedding_without_mutating_shared_row(self):
-        other = DiningItem.objects.create(
+        other = self.create_item(
             item_id=2,
             name=self.item.name,
             description=self.item.description,
@@ -123,13 +158,13 @@ class TestDiningEmbeddings(TestCase):
         self.assertNotEqual(self.item.embedding_id, old_id)
         self.assertEqual(self.item.embedding.model_revision, "a" * 40)
 
-    def test_batches_and_empty_database(self):
+    def test_model_handles_batch_size_and_empty_database(self):
         for item_id in range(2, 6):
-            DiningItem.objects.create(item_id=item_id, name=f"Item {item_id}")
-        self.assertEqual(self.generate(batch_size=2)["embeddings_created"], 5)
-        self.assertEqual(
-            [len(call.args[0]) for call in self.model.encode.call_args_list], [2, 2, 1]
-        )
+            self.create_item(item_id=item_id, name=f"Item {item_id}")
+        self.assertEqual(generate_item_embeddings(2)["embeddings_created"], 5)
+        self.model.encode.assert_called_once()
+        self.assertEqual(len(self.model.encode.call_args.args[0]), 5)
+        self.assertEqual(self.model.encode.call_args.kwargs["batch_size"], 2)
         DiningItem.objects.all().delete()
         self.load_model.reset_mock()
         self.assertEqual(generate_item_embeddings()["embeddings_created"], 0)
@@ -214,9 +249,38 @@ class TestDiningEmbeddings(TestCase):
         self.assertEqual(self.item.embedding.source_text, text)
         self.assertEqual(self.item.embedding.text_hash, hashlib.sha256(text.encode()).hexdigest())
 
+    def test_only_items_in_seven_day_local_window_are_processed_once(self):
+        self.assertEqual(self.today.isoformat(), "2026-11-29")
+        for item_id, offset in ((2, -1), (3, 1), (4, 6), (5, 7)):
+            item = DiningItem.objects.create(item_id=item_id, name=f"Item {item_id}")
+            station = self.create_station(self.today + timedelta(days=offset))
+            station.items.add(item, self.item)
+        DiningItem.objects.create(item_id=6, name="No menu")
+
+        stats = self.generate()
+        self.assertEqual(stats["embeddings_created"], 3)
+        self.assertEqual(stats["items_updated"], 3)
+        self.assertEqual(
+            set(DiningItem.objects.filter(embedding__isnull=False).values_list("pk", flat=True)),
+            {1, 3, 4},
+        )
+        self.assertEqual(len(self.model.encode.call_args.args[0]), 3)
+
+    def test_items_outside_window_keep_existing_embeddings(self):
+        self.generate()
+        embedding_id = self.item.embedding_id
+        DiningMenu.objects.update(date=self.today - timedelta(days=1))
+        self.load_model.reset_mock()
+        self.assertEqual(
+            self.generate(), {"embeddings_created": 0, "embeddings_reused": 0, "items_updated": 0}
+        )
+        self.load_model.assert_not_called()
+        self.assertEqual(self.item.embedding_id, embedding_id)
+        self.assertTrue(DiningEmbedding.objects.filter(pk=embedding_id).exists())
+
     def test_command_validates_batch_size_and_database(self):
-        with self.assertRaisesMessage(CommandError, "--batch-size must be positive"):
-            call_command("generate_dining_embeddings", batch_size=0)
+        with self.assertRaisesMessage(ValueError, "batch_size must be positive"):
+            generate_item_embeddings(batch_size=0)
         if connection.vendor != "postgresql":
             with self.assertRaisesMessage(CommandError, "PostgreSQL"):
                 call_command("generate_dining_embeddings")

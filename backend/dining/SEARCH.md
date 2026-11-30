@@ -140,18 +140,25 @@ pipenv run python manage.py generate_dining_embeddings
 ```
 
 The migration enables pgvector in each database before creating the vector table.
-The generation command requires PostgreSQL and uses already-loaded items; run
+The generation command requires PostgreSQL and considers only items linked to menus
+dated today through six days ahead, using America/New_York time. This matches the
+seven-day menu loader. Items on multiple menus are processed once; items with no
+menu in that window are skipped. Run
 `load_venues` and `load_next_menu` first if the database has no dining data. The
 first generation downloads the model from Hugging Face; subsequent runs use the
 local model cache. `--batch-size 16` lowers the number of texts encoded together
 (default 32). The model loads only when new embeddings are needed.
 
 Rerunning reuses existing embeddings, fills missing links, and repairs links after
-item text edits. During a menu refresh, unchanged normalized text preserves its
+item text edits within that window. Existing links and embeddings for items outside
+the window are retained. During a menu refresh, unchanged normalized text preserves its
 link; changed text clears it. Run generation after a refresh to fill those links.
 Generation does not run automatically in menu-loading commands or web requests.
 If an item changes during generation, its old snapshot is not attached; rerunning
-processes the updated text. Completed work is retained if a later batch fails.
+processes the updated text. SBERT handles batching inside one encoding call;
+all new vectors are held in memory and saved after that call completes. This
+keeps the flow simple for the current dining dataset. If encoding fails, rerun
+the command; embeddings saved by earlier runs can still be reused.
 Old embedding rows are retained for reuse rather than automatically deleted.
 
 Inspect the result in DataGrip:

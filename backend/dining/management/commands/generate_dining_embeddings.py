@@ -8,11 +8,11 @@ class Command(BaseCommand):
     help = "Generate SBERT embeddings for dining items, reusing identical text and model versions."
 
     def add_arguments(self, parser):
-        parser.add_argument("--batch-size", type=int, default=32)
+        parser.add_argument(
+            "--batch-size", type=int, default=32
+        )  # here for tuning, may need to adjust based on memory and speed
 
     def handle(self, *args, **options):
-        if options["batch_size"] < 1:
-            raise CommandError("--batch-size must be positive.")
         if connection.vendor != "postgresql":
             raise CommandError(
                 "Set DATABASE_URL to your PostgreSQL database before generating embeddings."

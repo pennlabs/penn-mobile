@@ -269,9 +269,10 @@ class DiningAPIWrapper:
             ),
         )
 
-    @transaction.atomic
+    @transaction.atomic  # may get rid of later
     def load_items(self, item_response):
         item_list = [self._build_dining_item(key, value) for key, value in item_response.items()]
+        # copy over embedding from existing items if the text has not changed
         existing = DiningItem.objects.select_for_update().in_bulk([item.pk for item in item_list])
         for item in item_list:
             previous = existing.get(int(item.pk))

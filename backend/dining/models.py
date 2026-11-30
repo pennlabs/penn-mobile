@@ -15,7 +15,9 @@ class Venue(models.Model):
 class DiningEmbedding(models.Model):
     source_text = models.TextField()
     text_hash = models.CharField(max_length=64)
-    model_name = models.CharField(max_length=255)
+    model_name = models.CharField(
+        max_length=255
+    )  # may not be necessary but useful for debugging if we change models in the future
     model_revision = models.CharField(max_length=40)
     vector = VectorField(dimensions=384)
     created_at = models.DateTimeField(auto_now_add=True)
@@ -38,7 +40,7 @@ class DiningItem(models.Model):
         DiningEmbedding,
         on_delete=models.SET_NULL,
         null=True,
-        blank=True,
+        blank=True,  # allow blank embedding in Django forms
         related_name="items",
     )
     allergens = models.CharField(max_length=1000, blank=True)
