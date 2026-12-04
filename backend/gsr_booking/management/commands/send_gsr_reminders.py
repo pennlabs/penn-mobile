@@ -4,7 +4,6 @@ from django.core.management.base import BaseCommand
 from django.utils import timezone
 
 from gsr_booking.models import Reservation
-from user.models import NotificationSetting
 from user.notifications import send_push_notifications
 
 
@@ -28,7 +27,7 @@ class Command(BaseCommand):
                 )
                 send_push_notifications(
                     [reservation.creator.username],
-                    NotificationSetting.SERVICE_GSR_BOOKING,
+                    "GSR_BOOKING",
                     title,
                     body,
                 )

@@ -27,13 +27,9 @@ export class MyChart extends PennLabsChart {
         cmd: ['celery', '-A', 'pennmobile', 'worker', '-linfo'],
         secretMounts: [
           {
-            name: "penn-mobile",
-            subPath: "ios-key",
-            mountPath: "/app/ios_key.p8",
-          },
-          {
-            name: 'penn-mobile-apns-prod',
-            mountPath: '/app/secrets/notifications/ios/prod',
+            name: 'penn-mobile-push',
+            subPath: 'apns-prod.pem',
+            mountPath: '/app/secrets/notifications/ios/prod/apns-prod.pem',
           },
           {
             name: 'penn-mobile-apns-dev',
@@ -57,25 +53,6 @@ export class MyChart extends PennLabsChart {
         image: backendImage,
         secret,
         replicas: 1,
-        secretMounts: [
-          {
-            name: "penn-mobile",
-            subPath: "ios-key",
-            mountPath: "/app/ios_key.p8",
-          },
-          {
-            name: 'penn-mobile-apns-prod',
-            mountPath: '/app/secrets/notifications/ios/prod',
-          },
-          {
-            name: 'penn-mobile-apns-dev',
-            mountPath: '/app/secrets/notifications/ios/dev',
-          },
-          {
-            name: 'penn-mobile-fcm',
-            mountPath: '/app/secrets/notifications/android',
-          }
-        ]
       },
       domains: [
         { host: 'studentlife.pennlabs.org', isSubdomain: true, paths: ['/'] },

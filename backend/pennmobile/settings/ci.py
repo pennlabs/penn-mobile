@@ -6,3 +6,6 @@ TEST_RUNNER = "pennmobile.test_runner.MobileTestCIRunner"
 
 TEST_OUTPUT_VERBOSE = 2
 TEST_OUTPUT_DIR = "test-results"
+
+# Run celery tasks synchronously so a broker isn't needed
+CELERY_TASK_ALWAYS_EAGER = True

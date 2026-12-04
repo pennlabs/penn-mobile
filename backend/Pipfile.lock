@@ -1,7 +1,7 @@
 {
     "_meta": {
         "hash": {
-            "sha256": "78056ff4ce10cdab1ef1f2a01ae8edeb4002f7f370d5fa65bfaec024419c7792"
+            "sha256": "ba5531a670c301e380d06592665dfdec15e0e2581f3a66b427c4c5299867b832"
         },
         "pipfile-spec": 6,
         "requires": {
@@ -40,13 +40,6 @@
             ],
             "markers": "python_version >= '3.10'",
             "version": "==4.13.0"
-        },
-        "apns2": {
-            "hashes": [
-                "sha256:24167f486a89d8303015613e104bac03e2a3d7154d213c12f75d3d404727837a"
-            ],
-            "index": "pypi",
-            "version": "==0.1.3"
         },
         "asgiref": {
             "hashes": [
@@ -800,13 +793,6 @@
             ],
             "markers": "python_version >= '3.8'",
             "version": "==0.28.1"
-        },
-        "hyper": {
-            "hashes": [
-                "sha256:034b6ad6d0ba2dafa948e5d893337ffa376ececa5725f7cc59f9319a11b0b3f3",
-                "sha256:5b75427b2c0cc6cdf216e70ff1dc331014040444ee522daa6e5001fc0942716a"
-            ],
-            "version": "==0.5.0"
         },
         "hyperframe": {
             "hashes": [

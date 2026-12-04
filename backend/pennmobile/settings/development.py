@@ -19,3 +19,6 @@ CSRF_TRUSTED_ORIGINS = ["http://localhost:3000"]
 os.environ["OAUTHLIB_INSECURE_TRANSPORT"] = "1"
 
 CACHES = {"default": {"BACKEND": "django.core.cache.backends.dummy.DummyCache"}}
+
+# Run celery tasks synchronously so a broker isn't needed
+CELERY_TASK_ALWAYS_EAGER = True

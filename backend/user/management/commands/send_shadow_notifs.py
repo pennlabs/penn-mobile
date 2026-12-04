@@ -2,7 +2,7 @@ import json
 
 from django.core.management.base import BaseCommand
 
-from user.notifications import send_push_notifications
+from user.notifications import send_shadow_notifications
 
 
 class Command(BaseCommand):
@@ -46,9 +46,7 @@ class Command(BaseCommand):
             users = None
 
         # send notifications
-        _, failed_users = send_push_notifications(
-            users, None, None, message, delay, is_dev, is_shadow=True
-        )
+        _, failed_users = send_shadow_notifications(users, message, delay, is_dev)
 
         if len(failed_users) > 0:
             self.stdout.write("Unavailable token(s) for " + ", ".join(failed_users) + ".")
