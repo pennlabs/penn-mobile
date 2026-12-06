@@ -121,7 +121,7 @@ class LeaderboardByDateView(APIView):
             entries = entries.filter(user__gameuser__major__in=majors)
         if (year := params.get("year")) is not None:
             if not year.isdigit():
-                return None, Response({"detail": "year must be a non-negative integer."}, status=400)
+                return None, Response({"detail": "year must be a non-negative int."}, status=400)
             entries = entries.filter(user__gameuser__graduation_year=int(year))
         return entries, None
 
