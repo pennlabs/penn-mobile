@@ -15,6 +15,17 @@ POSSIBLE_WORDS = ["cat", "dog", "fog", "log", "lag"]
 SEED = "abc123"
 
 
+class TestTodayGameView(TestCase):
+    def test_missing_board_returns_not_found(self):
+        user = User.objects.create_user("user")
+        self.client.force_login(user)
+
+        response = self.client.get("/games/word-hunt/today/")
+
+        self.assertEqual(404, response.status_code)
+        self.assertEqual("No game found for today.", response.json()["detail"])
+
+
 class TestGameUserProfileView(TestCase):
     def setUp(self):
         self.client = APIClient()
@@ -218,6 +229,21 @@ class TestSubmitScoreView(TestCase):
         self.assertEqual(400, invalid.status_code)
         self.assertEqual(201, valid.status_code)
         self.assertEqual(400, duplicate.status_code)
+
+    def test_invalid_word_lists_are_rejected(self):
+        cases = [
+            ("cat", "words must be a list."),
+            (["cat", " CAT "], "Duplicate words submitted."),
+        ]
+        for words, detail in cases:
+            with self.subTest(words=words):
+                payload = {"words": words, "score": 200}
+                response = self.client.post(
+                    f"/games/word-hunt/{DATE}/submit/", payload, format="json"
+                )
+                self.assertEqual(400, response.status_code)
+                self.assertEqual(detail, response.json()["detail"])
+        self.assertFalse(LeaderboardEntry.objects.exists())
 
     def test_mismatched_score_rejected(self):
         response = self.client.post(
