@@ -12,34 +12,6 @@ from pennmobile.analytics import LabsAnalytics
 LEADERBOARD_SORT_FIELDS = ("score", "num_words_found", "submitted_at")
 
 
-def assign_ranks(entries, field):
-    rank = 0
-    previous = object()
-    for index, entry in enumerate(entries, start=1):
-        value = getattr(entry, field)
-        if value != previous:
-            rank = index
-            previous = value
-        entry.rank = rank
-
-
-def rank_for(entries, entry, field, descending):
-    lookup = f"{field}__gt" if descending else f"{field}__lt"
-    return entries.filter(**{lookup: getattr(entry, field)}).count() + 1
-
-
-def apply_leaderboard_filters(entries, params):
-    if schools := params.getlist("school"):
-        entries = entries.filter(user__gameuser__school__in=schools)
-    if majors := params.getlist("major"):
-        entries = entries.filter(user__gameuser__major__in=majors)
-    if (year := params.get("year")) is not None:
-        if not year.isdigit():
-            return None, Response({"detail": "year must be a non-negative integer."}, status=400)
-        entries = entries.filter(user__gameuser__graduation_year=int(year))
-    return entries, None
-
-
 @LabsAnalytics.record_apiview(
     ViewEntry(name="game-today"),
 )
@@ -101,7 +73,7 @@ class LeaderboardByDateView(APIView):
             return Response(
                 {"detail": f"sort must be one of {list(LEADERBOARD_SORT_FIELDS)}."}, status=400
             )
-        entries, error = apply_leaderboard_filters(
+        entries, error = self.apply_leaderboard_filters(
             game.scores.select_related("user__gameuser"), request.query_params
         )
         if error:
@@ -116,7 +88,7 @@ class LeaderboardByDateView(APIView):
                 return Response({"detail": "limit must be a non-negative integer."}, status=400)
             top = visible[: int(limit)]
         top = list(top)
-        assign_ranks(top, field)
+        self.assign_ranks(top, field)
 
         payload = {
             "leaderboard": LeaderboardEntrySerializer(top, many=True).data,
@@ -124,9 +96,34 @@ class LeaderboardByDateView(APIView):
         }
         mine = entries.filter(user=request.user).first()
         if mine:
-            mine.rank = rank_for(entries, mine, field, descending)
+            mine.rank = self.rank_for(entries, mine, field, descending)
             payload["me"] = LeaderboardEntrySerializer(mine).data
         return Response(payload)
+
+    def assign_ranks(self, entries, field):
+        rank = 0
+        previous = object()
+        for index, entry in enumerate(entries, start=1):
+            value = getattr(entry, field)
+            if value != previous:
+                rank = index
+                previous = value
+            entry.rank = rank
+
+    def rank_for(self, entries, entry, field, descending):
+        lookup = f"{field}__gt" if descending else f"{field}__lt"
+        return entries.filter(**{lookup: getattr(entry, field)}).count() + 1
+
+    def apply_leaderboard_filters(self, entries, params):
+        if schools := params.getlist("school"):
+            entries = entries.filter(user__gameuser__school__in=schools)
+        if majors := params.getlist("major"):
+            entries = entries.filter(user__gameuser__major__in=majors)
+        if (year := params.get("year")) is not None:
+            if not year.isdigit():
+                return None, Response({"detail": "year must be a non-negative integer."}, status=400)
+            entries = entries.filter(user__gameuser__graduation_year=int(year))
+        return entries, None
 
 
 @LabsAnalytics.record_apiview(
@@ -144,9 +141,7 @@ class GameUserProfileView(APIView):
     def patch(self, request):
         serializer = GameUserSerializer(data=request.data, partial=True)
         serializer.is_valid(raise_exception=True)
-        game_user = GameUser.for_user(
-            request.user, anonymized=serializer.validated_data.get("anonymized")
-        )
+        GameUser.for_user(request.user, anonymized=serializer.validated_data.get("anonymized"))
         game_user = GameUser.sync_from_platform(request.user)
         return Response(GameUserSerializer(game_user).data)
 
