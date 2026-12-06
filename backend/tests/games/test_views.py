@@ -233,6 +233,8 @@ class TestSubmitScoreView(TestCase):
                 payload = {"words": ["cat"]}
                 if score is not None:
                     payload["score"] = score
-                response = self.client.post(f"/games/word-hunt/{DATE}/submit/", payload, format="json")
+                response = self.client.post(
+                    f"/games/word-hunt/{DATE}/submit/", payload, format="json"
+                )
                 self.assertEqual(400, response.status_code)
         self.assertFalse(LeaderboardEntry.objects.exists())
