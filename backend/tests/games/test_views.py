@@ -26,6 +26,19 @@ class TestTodayGameView(TestCase):
         self.assertEqual("No game found for today.", response.json()["detail"])
 
 
+class TestGameByDateView(TestCase):
+    def test_fetches_board_for_requested_date(self):
+        self.client.force_login(User.objects.create_user("user"))
+        Game.objects.create(date=DATE, board=BOARD, possible_words=POSSIBLE_WORDS, seed=SEED)
+
+        response = self.client.get(f"/games/word-hunt/{DATE}/")
+
+        self.assertEqual(200, response.status_code)
+        self.assertEqual(
+            {"date": DATE, "board": BOARD, "possible_words": POSSIBLE_WORDS}, response.json()
+        )
+
+
 class TestGameUserProfileView(TestCase):
     def setUp(self):
         self.client = APIClient()

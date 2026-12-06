@@ -1,4 +1,5 @@
 from collections import Counter
+from unittest.mock import patch
 
 from django.test import SimpleTestCase
 
@@ -77,6 +78,14 @@ class TestGenerateGame(SimpleTestCase):
                 f"Letter '{letter}' from seed not sufficiently present on board",
             )
 
+    def test_retries_when_seed_path_is_blocked(self):
+        with patch("games.generator.neighbors", return_value=()), patch(
+            "games.generator.generate_game", return_value=(self.game, self.seed)
+        ) as retry:
+            self.assertEqual((self.game, self.seed), generate_game())
+
+        retry.assert_called_once_with()
+
 
 class TestSolveGame(SimpleTestCase):
     def setUp(self):
@@ -113,6 +122,14 @@ class TestSolveGame(SimpleTestCase):
         result = solve_game(board)
         for word in result:
             self.assertIn(word, WORD_SET)
+
+    def test_solver_stops_at_max_word_length(self):
+        board = [list("cats"), list("zzzz"), list("zzzz"), list("zzzz")]
+
+        words = solve_game(board, max_len=3)
+
+        self.assertIn("cat", words)
+        self.assertNotIn("cats", words)
 
 
 class TestGenerateGoodGame(SimpleTestCase):

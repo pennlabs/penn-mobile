@@ -18,6 +18,12 @@ POSSIBLE_WORDS = ["cat", "dog", "fog", "log", "lag"]
 SEED = "garden"
 
 
+class TestGameModel(TestCase):
+    def test_str_representation(self):
+        game = Game(date=DATE, board=BOARD, possible_words=POSSIBLE_WORDS, seed=SEED)
+        self.assertEqual(str(DATE), str(game))
+
+
 class TestGameUserModel(TestCase):
     def setUp(self):
         self.user = User.objects.create_user("user1", "user1@seas.upenn.edu", "pass")
