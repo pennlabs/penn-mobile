@@ -141,7 +141,9 @@ class GameUserProfileView(APIView):
     def patch(self, request):
         serializer = GameUserSerializer(data=request.data, partial=True)
         serializer.is_valid(raise_exception=True)
-        GameUser.for_user(request.user, anonymized=serializer.validated_data.get("anonymized"))
+        GameUser.for_user(
+            request.user, anonymized=serializer.validated_data.get("anonymized")
+        )
         game_user = GameUser.sync_from_platform(request.user)
         return Response(GameUserSerializer(game_user).data)
 
