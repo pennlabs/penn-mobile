@@ -1,8 +1,11 @@
+import runpy
 from collections import Counter
+from io import BytesIO
 from unittest.mock import patch
 
 from django.test import SimpleTestCase
 
+from games import generator
 from games.generator import (
     MAX_LEN,
     MIN_TOTAL_WORDS,
@@ -13,6 +16,23 @@ from games.generator import (
     neighbors,
     solve_game,
 )
+
+
+class TestWordList(SimpleTestCase):
+    def test_ignores_nonalphabetic_dictionary_entries(self):
+        with patch("zipfile.ZipFile.open", return_value=BytesIO(b"planet\nnon-word\n")):
+            loaded = runpy.run_path(generator.__file__)
+
+        self.assertEqual({"planet"}, loaded["WORD_SET"])
+
+    def test_reports_missing_dictionary(self):
+        with patch("pathlib.Path.exists", return_value=False):
+            with self.assertRaisesRegex(FileNotFoundError, "words.txt.zip not found"):
+                runpy.run_path(generator.__file__)
+
+        with patch("zipfile.ZipFile.open", side_effect=KeyError("words.txt")):
+            with self.assertRaisesRegex(FileNotFoundError, "words.txt is not in"):
+                runpy.run_path(generator.__file__)
 
 
 class TestNeighbors(SimpleTestCase):
