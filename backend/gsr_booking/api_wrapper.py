@@ -2,15 +2,19 @@ import datetime
 import logging
 import re
 from abc import ABC, abstractmethod
+from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import TimeoutError as FutureTimeout
 from enum import Enum
 from random import randint
+from threading import BoundedSemaphore
+from time import monotonic
 
 import requests
 from bs4 import BeautifulSoup
 from django.conf import settings
 from django.contrib.auth import get_user_model
-from django.db.models import F, Prefetch, Q, Sum
-from django.db.models.functions import Coalesce
+from django.db.models import F, Prefetch, Q, Sum, Value
+from django.db.models.functions import Coalesce, Greatest, Least
 from django.shortcuts import get_object_or_404
 from django.utils import timezone
 from requests.auth import HTTPBasicAuth
@@ -38,8 +42,32 @@ PENNGROUPS_URL = (
 LOCATION_BLACKLIST = {3620, 2636, 2611, 3217, 2637, 2634}
 ROOM_BLACKLIST = {7176, 16970, 16998, 17625}
 
+# AGH 210 is absent from the LibCal AGH category.
+PENN_LABS_AGH_ROOMS = {
+    172129: "AGH 206",
+    182996: "AGH 212",
+    182997: "AGH 215",
+    182998: "AGH 300A",
+    183000: "AGH 300B",
+    183001: "AGH 300C",
+    183016: "AGH 306B",
+    183002: "AGH 308",
+    183003: "AGH 310",
+    183004: "AGH 312",
+    183005: "AGH 314",
+    183011: "AGH 316A",
+    183015: "AGH 318",
+    191384: "AGH 334",
+}
+PENN_LABS_AGH_ROOM_IDS = PENN_LABS_AGH_ROOMS.keys()
+
 WHARTON_CREDIT_LIMIT = 6
 LIBCAL_CREDIT_LIMIT = 6
+AGH_PREFLIGHT_TIMEOUT = 5
+AGH_PREFLIGHT_LOOKUP_TIMEOUT = 1
+AGH_PREFLIGHT_PROCESS_WORKERS = 16
+agh_preflight_executor = ThreadPoolExecutor(max_workers=AGH_PREFLIGHT_PROCESS_WORKERS)
+agh_preflight_slots = BoundedSemaphore(AGH_PREFLIGHT_PROCESS_WORKERS)
 
 
 class CreditType(Enum):
@@ -208,18 +236,25 @@ class PennGroupsBookingWrapper(AbstractBookingWrapper):
             "grant_type": "client_credentials",
         }
 
-        response = requests.post(f"{API_URL}/1.1/oauth/token", body)
+        try:
+            response = requests.post(f"{API_URL}/1.1/oauth/token", body, timeout=10)
+        except requests.RequestException as e:
+            raise APIError("AGH LibCal: Could not reach token endpoint") from e
 
         if response.status_code != 200:
             raise APIError(f"AGH LibCal: HTTP {response.status_code} when getting token")
 
-        response = response.json()
+        try:
+            token_data = response.json()
+            token = token_data["access_token"]
+            expires_in = int(token_data["expires_in"])
+        except (ValueError, KeyError, TypeError) as e:
+            raise APIError("AGH LibCal: Invalid token response") from e
+        if not isinstance(token, str) or not token:
+            raise APIError("AGH LibCal: Invalid token response")
 
-        if "error" in response:
-            raise APIError(f"AGH LibCal: {response['error']}, {response.get('error_description')}")
-
-        self.expiration = timezone.localtime() + datetime.timedelta(seconds=response["expires_in"])
-        self.token = response["access_token"]
+        self.expiration = timezone.localtime() + datetime.timedelta(seconds=expires_in)
+        self.token = token
 
     def request(self, *args, **kwargs):
         """Make a signed request to the libcal API using AGH credentials."""
@@ -238,7 +273,7 @@ class PennGroupsBookingWrapper(AbstractBookingWrapper):
         except (ConnectTimeout, ReadTimeout, ConnectionError):
             raise APIError("AGH LibCal: Connection timeout")
 
-    def get_authorized_rooms(self, user):
+    def get_authorized_rooms(self, user, timeout=5):
         """
         Check which AGH rooms the user can access via PennGroups API.
         Returns dict mapping room extensions to their group info, or empty dict if none.
@@ -250,7 +285,7 @@ class PennGroupsBookingWrapper(AbstractBookingWrapper):
             response = requests.get(
                 url,
                 auth=HTTPBasicAuth(settings.PENNGROUPS_USERNAME, settings.PENNGROUPS_PASSWORD),
-                timeout=5,
+                timeout=timeout,
             )
 
             # Check HTTP status first
@@ -327,34 +362,27 @@ class PennGroupsBookingWrapper(AbstractBookingWrapper):
         if not authorized_rooms:
             raise APIError("AGH rooms are only available to SEAS students")
 
-        # Verify that the specific room (rid) matches one of the authorized rooms
+        room_name = self.get_room_name(rid)
+        if not self.is_room_authorized(room_name, authorized_rooms):
+            raise APIError(f"AGH LibCal: User not authorized for room {room_name}")
+
+        return self._reserve_room(rid, start, end, user)
+
+    def get_room_name(self, rid):
+        response = self.request("GET", f"{API_URL}/1.1/space/item/{rid}", timeout=10)
+        if response.status_code != 200:
+            raise APIError(
+                f"AGH LibCal: Room not found or unavailable (HTTP {response.status_code})"
+            )
         try:
-            # Get room details to extract room name for authorization check
-            room_response = self.request("GET", f"{API_URL}/1.1/space/item/{rid}")
+            name = response.json()[0]["name"]
+        except (ValueError, IndexError, KeyError, TypeError) as e:
+            raise APIError("AGH LibCal: Unable to read room details") from e
+        if not isinstance(name, str) or not name.strip():
+            raise APIError("AGH LibCal: Invalid room name")
+        return name
 
-            # Check status code BEFORE calling .json()
-            if room_response.status_code != 200:
-                raise APIError(
-                    f"AGH LibCal: Room not found or unavailable (HTTP {room_response.status_code})"
-                )
-
-            room_data = room_response.json()
-
-            # LibCal space/item endpoint returns a list with one item
-            if not room_data or len(room_data) == 0:
-                raise APIError("AGH LibCal: Empty room data returned")
-
-            room_name = room_data[0].get("name", "")
-
-            # Check if user is authorized for this specific room
-            if not self.is_room_authorized(room_name, authorized_rooms):
-                raise APIError(f"AGH LibCal: User not authorized for room {room_name}")
-
-        except APIError:
-            raise
-        except Exception as e:
-            raise APIError(f"AGH LibCal: Unable to verify room authorization: {str(e)}")
-
+    def _reserve_room(self, rid, start, end, user):
         # turns parameters into valid json format, then books room
         payload = {
             "start": start,
@@ -401,18 +429,13 @@ class PennGroupsBookingWrapper(AbstractBookingWrapper):
             raise APIError("LibCal: " + response[0]["error"])
         return response
 
-    def get_availability(self, gid, start, end, user):
-        """
-        Returns a list of AGH rooms and their availabilities.
-        Filter to only rooms the user is authorized for.
-        """
-        # First check SEAS membership
+    def get_availability(self, gid, start, end, user, group=None):
+        """Return live slots for personally authorized and group-eligible rooms."""
         try:
-            authorized_rooms = self.get_authorized_rooms(user)
+            authorized_extensions = self.get_authorized_rooms(user)
         except APIError:
-            return []
-
-        if not authorized_rooms:
+            authorized_extensions = {}
+        if group is None and not authorized_extensions:
             return []
 
         # Fetch availability from LibCal using AGH credentials
@@ -430,8 +453,12 @@ class PennGroupsBookingWrapper(AbstractBookingWrapper):
 
         # Get items for AGH category
         response = self.request("GET", f"{API_URL}/1.1/space/category/{gid}").json()
-        items = response[0]["items"]
-        items = ",".join([str(item) for item in items])
+        item_ids = response[0]["items"]
+        if group is not None and not authorized_extensions:
+            item_ids = [item for item in item_ids if item in PENN_LABS_AGH_ROOM_IDS]
+        if not item_ids:
+            return []
+        items = ",".join(map(str, item_ids))
 
         response = self.request("GET", f"{API_URL}/1.1/space/item/{items}?{range_str}")
 
@@ -440,15 +467,12 @@ class PennGroupsBookingWrapper(AbstractBookingWrapper):
 
         all_rooms = response.json()
 
-        # Filter to authorized rooms using proper name mapping
-        authorized_extensions = set(authorized_rooms.keys())
-
         filtered_rooms = []
         for room in all_rooms:
             room_name = room.get("name", "")
 
-            # Use proper room name mapping instead of substring matching
-            if self.is_room_authorized(room_name, authorized_extensions):
+            is_group_room = group is not None and room["id"] in PENN_LABS_AGH_ROOM_IDS
+            if is_group_room or self.is_room_authorized(room_name, authorized_extensions):
                 filtered_rooms.append(
                     {
                         "room_name": room["name"],
@@ -716,26 +740,31 @@ class BookingHandler:
         )
         return self.format_members(ret)
 
-    def get_seas_members(self, group):
+    def get_seas_members(self, group, booking_start):
         """Get SEAS members with LibCal-style credits for AGH bookings"""
-        day_start = timezone.localtime().replace(hour=0, minute=0, second=0, microsecond=0)
+        day_start = timezone.localtime(booking_start).replace(
+            hour=0, minute=0, second=0, microsecond=0
+        )
         day_end = day_start + datetime.timedelta(days=1)
-        two_hours = datetime.timedelta(hours=2)
+        daily_limit = datetime.timedelta(hours=4)
         zero_min = datetime.timedelta(minutes=0)
 
-        # AGH/SEAS allows 2 hours a day, same as regular LibCal
+        # AGH allows four hours per member per day.
         ret = (
-            GroupMembership.objects.filter(group=group, is_seas=True)
+            GroupMembership.objects.filter(
+                group=group, accepted=True, is_seas=True, user__isnull=False
+            )
             .values("user")
             .annotate(
-                credits=two_hours
+                credits=daily_limit
                 - Coalesce(
                     Sum(
-                        F("user__gsrbooking__end") - F("user__gsrbooking__start"),
+                        Least(F("user__gsrbooking__end"), Value(day_end))
+                        - Greatest(F("user__gsrbooking__start"), Value(day_start)),
                         filter=Q(user__gsrbooking__gsr__kind=GSR.KIND_PENNGROUPS)
                         & Q(user__gsrbooking__is_cancelled=False)
-                        & Q(user__gsrbooking__start__gte=day_start)
-                        & Q(user__gsrbooking__end__lte=day_end),
+                        & Q(user__gsrbooking__start__lt=day_end)
+                        & Q(user__gsrbooking__end__gt=day_start),
                     ),
                     zero_min,
                 )
@@ -749,9 +778,70 @@ class BookingHandler:
                 "user__email",
                 "credits",
             )
-            .order_by("?")[:LIBCAL_CREDIT_LIMIT]
+            .order_by("-credits", "?")
         )
         return self.format_members(ret)
+
+    def get_authorized_agh_members(self, group, room_name, start, end):
+        duration = end - start
+        candidates = self.get_seas_members(group, start)
+        zero = datetime.timedelta()
+        possible_credits = [credits for _, credits in candidates]
+        if sum(possible_credits[:LIBCAL_CREDIT_LIMIT], zero) < duration:
+            return []
+
+        deadline = monotonic() + AGH_PREFLIGHT_TIMEOUT
+        retry_message = "Couldn't verify enough PennGroups access. Try again shortly."
+
+        def scan_candidates():
+            members = []
+            verified_credits = zero
+            for candidate, credits in candidates:
+                remaining = deadline - monotonic()
+                if remaining <= 0:
+                    break
+                try:
+                    rooms = self.PBW.get_authorized_rooms(
+                        candidate, timeout=min(remaining, AGH_PREFLIGHT_LOOKUP_TIMEOUT)
+                    )
+                except APIError:
+                    continue  # Failed lookups leave these credits uncertain.
+
+                if monotonic() >= deadline:
+                    break
+                if self.PBW.is_room_authorized(room_name, rooms):
+                    members.append((candidate, credits))
+                    verified_credits += credits
+                    if verified_credits >= duration:
+                        return members
+                    if len(members) == LIBCAL_CREDIT_LIMIT:
+                        break
+                else:
+                    possible_credits.remove(credits)
+                    if sum(possible_credits[:LIBCAL_CREDIT_LIMIT], zero) < duration:
+                        return members
+
+            raise APIError(retry_message)
+
+        slots = agh_preflight_slots
+        if not slots.acquire(timeout=max(0, deadline - monotonic())):
+            raise APIError(retry_message)
+        try:
+            future = agh_preflight_executor.submit(scan_candidates)
+        except BaseException:
+            slots.release()
+            raise
+
+        # The worker can outlive the request, so release capacity only when it exits.
+        future.add_done_callback(lambda _: slots.release())
+        try:
+            members = future.result(timeout=max(0, deadline - monotonic()))
+        except FutureTimeout as e:
+            future.cancel()
+            raise APIError(retry_message) from e
+        if monotonic() >= deadline:
+            raise APIError(retry_message)
+        return members
 
     def book_room(self, gid, rid, room_name, start, end, user, group=None):
         """Book a room using the appropriate wrapper based on the GSR kind"""
@@ -760,6 +850,10 @@ class BookingHandler:
         gsr = get_object_or_404(GSR, gid=gid)
         start = datetime.datetime.strptime(start, "%Y-%m-%dT%H:%M:%S%z")
         end = datetime.datetime.strptime(end, "%Y-%m-%dT%H:%M:%S%z")
+
+        duration = end - start
+        if duration <= datetime.timedelta():
+            raise APIError("Booking end time must be after the start time")
 
         # Determine which wrapper and members to use based on GSR kind
         if gsr.kind == GSR.KIND_WHARTON:
@@ -770,12 +864,27 @@ class BookingHandler:
                 else self.get_wharton_members(group, gsr.id)
             )
         elif gsr.kind == GSR.KIND_PENNGROUPS:
-            book_func = self.PBW.book_room
-            members = (
-                [(user, datetime.timedelta(days=99))]
-                if group is None
-                else self.get_seas_members(group)
+            if duration > datetime.timedelta(hours=2):
+                raise APIError("AGH bookings are limited to 120 minutes")
+            requested_room_id = str(rid)
+            group_room_id = next(
+                (item for item in PENN_LABS_AGH_ROOM_IDS if str(item) == requested_room_id), None
             )
+            if group is None or group_room_id is None:
+                group = None
+                book_func = self.PBW.book_room
+                members = [(user, datetime.timedelta(days=99))]
+            else:
+                local_start = timezone.localtime(start)
+                next_midnight = local_start.replace(
+                    hour=0, minute=0, second=0, microsecond=0
+                ) + datetime.timedelta(days=1)
+                if end > next_midnight:
+                    raise APIError("AGH group bookings must fit within one calendar day")
+                rid = group_room_id
+                room_name = self.PBW.get_room_name(rid)
+                members = self.get_authorized_agh_members(group, room_name, start, end)
+                book_func = self.PBW._reserve_room
         else:  # LIBCAL
             book_func = self.LBW.book_room
             members = (
@@ -789,7 +898,10 @@ class BookingHandler:
             datetime.timedelta(minutes=0),
         )
 
-        if (end - start) >= total_time_available:
+        is_agh_group = gsr.kind == GSR.KIND_PENNGROUPS and group is not None
+        if duration > total_time_available or (
+            duration == total_time_available and not is_agh_group
+        ):
             raise APIError("Error: Not enough credits")
 
         reservation = Reservation.objects.create(start=start, end=end, creator=user, group=group)
@@ -877,7 +989,7 @@ class BookingHandler:
         if gsr.kind == GSR.KIND_WHARTON:
             rooms = self.WBW.get_availability(lid, start, end, user)
         elif gsr.kind == GSR.KIND_PENNGROUPS:
-            rooms = self.PBW.get_availability(gid, start, end, user)
+            rooms = self.PBW.get_availability(gid, start, end, user, group=group)
         else:  # LIBCAL
             rooms = self.LBW.get_availability(gid, start, end, user)
 
