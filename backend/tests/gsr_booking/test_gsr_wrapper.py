@@ -1,5 +1,6 @@
 import json
 from datetime import timedelta
+from threading import BoundedSemaphore, Event
 from unittest import mock
 
 from django.contrib.auth import get_user_model
@@ -567,7 +568,7 @@ class TestBookingWrapper(TestCase):
         membership2.refresh_from_db()
         self.assertTrue(membership2.is_seas)
 
-        start = timezone.localtime()
+        start = timezone.localtime().replace(hour=10, minute=0, second=0, microsecond=0)
         end = start + timedelta(hours=2)
 
         reservation = GSRBooker.book_room(
@@ -691,60 +692,228 @@ class TestBookingWrapper(TestCase):
         self.assertIn("authorized", str(context.exception).lower())
 
     @mock.patch("gsr_booking.models.WhartonGSRBooker.is_wharton", return_value=False)
-    @mock.patch("requests.get", mock_penngroups_api_get)
     @mock.patch("gsr_booking.api_wrapper.PennGroupsBookingWrapper.request", mock_agh_libcal_request)
-    @mock.patch("gsr_booking.models.PennGroupsGSRBooker.is_seas", return_value=True)
-    def test_group_penngroups_availability(self, mock_model_is_seas, mock_is_wharton):
-        """Test group availability for AGH rooms"""
-        # Test that group availability works when group has SEAS members
-        # When creating membership, is_seas will be auto-set to True by the model
-        membership = GroupMembership.objects.create(
-            user=self.user, group=self.group, accepted=True, is_seas=None
-        )
-        # Verify is_seas was automatically set
-        membership.refresh_from_db()
-        self.assertTrue(membership.is_seas)
+    def test_group_penngroups_availability(self, mock_is_wharton):
+        with mock.patch(
+            "gsr_booking.api_wrapper.PENN_LABS_AGH_ROOM_IDS", {172129}
+        ), mock.patch.object(
+            GSRBooker.PBW, "get_authorized_rooms", return_value={"GroupStudyRoom_334": {}}
+        ) as get_authorized_rooms:
+            args = ("20157", 42437, "2025-10-30", "2025-10-31", self.group_user, self.group)
+            availability = GSRBooker.get_availability(*args)
+            get_authorized_rooms.assert_called_once_with(self.group_user)
+            self.assertEqual(
+                ["AGH 206", "AGH 334"], [room["room_name"] for room in availability["rooms"]]
+            )
 
-        availability = GSRBooker.get_availability(
-            "20157", 42437, "2025-10-30", "2025-10-31", self.group_user, self.group
-        )
-
-        self.assertIn("name", availability)
-        self.assertIn("gid", availability)
-        self.assertIn("rooms", availability)
-        self.assertEqual("Amy Gutmann Hall", availability["name"])
-
-        # Should only return authorized rooms
-        rooms = availability["rooms"]
-        room_names = [room["room_name"] for room in rooms]
-        self.assertIn("AGH 206", room_names)
-        self.assertIn("AGH 334", room_names)
+            get_authorized_rooms.side_effect = APIError("PennGroups unavailable")
+            availability = GSRBooker.get_availability(*args)
+            self.assertEqual(["AGH 206"], [room["room_name"] for room in availability["rooms"]])
 
     @mock.patch("gsr_booking.models.WhartonGSRBooker.is_wharton", return_value=False)
-    @mock.patch("requests.get", mock_non_seas_get)
     @mock.patch("gsr_booking.api_wrapper.PennGroupsBookingWrapper.request", mock_agh_libcal_request)
-    @mock.patch("gsr_booking.models.PennGroupsGSRBooker.is_seas", return_value=False)
-    def test_group_penngroups_availability_no_seas_members(
-        self, mock_model_is_seas, mock_is_wharton
-    ):
-        """Test that group availability returns empty when group has no SEAS members"""
-        # Group has no SEAS members - when creating membership, is_seas will be auto-set to False
-        membership = GroupMembership.objects.create(
-            user=self.user, group=self.group, accepted=True, is_seas=None
+    def test_group_penngroups_preflights_authorized_credits(self, mock_is_wharton):
+        start = timezone.localtime().replace(hour=10, minute=0, second=0, microsecond=0)
+        end = start + timedelta(minutes=30)
+        args = (
+            42437,
+            "172129",
+            "AGH 206",
+            start.isoformat(),
+            end.isoformat(),
+            self.group_user,
+            self.group,
         )
-        # Verify is_seas was automatically set to False
-        membership.refresh_from_db()
-        self.assertFalse(membership.is_seas)
+        candidates = [(self.group_user, timedelta(hours=2)), (self.user, timedelta(minutes=30))]
 
-        # Should raise APIError when trying to get availability with no SEAS members
-        # Note: The actual implementation may return empty list instead of raising error
-        availability = GSRBooker.get_availability(
-            "20157", 42437, "2025-10-30", "2025-10-31", self.group_user, self.group
+        with mock.patch.object(GSRBooker, "get_seas_members", return_value=candidates):
+            with mock.patch.object(GSRBooker.PBW, "get_authorized_rooms", return_value={}):
+                with self.assertRaisesMessage(APIError, "Not enough credits"):
+                    GSRBooker.book_room(*args)
+                self.assertFalse(Reservation.objects.exists())
+
+            with mock.patch.object(
+                GSRBooker.PBW, "get_authorized_rooms", side_effect=APIError("outage")
+            ):
+                with self.assertRaisesMessage(APIError, "Couldn't verify enough PennGroups access"):
+                    GSRBooker.book_room(*args)
+                self.assertFalse(Reservation.objects.exists())
+
+            with mock.patch.object(
+                GSRBooker.PBW,
+                "get_authorized_rooms",
+                side_effect=lambda candidate, **kwargs: (
+                    {"GroupStudyRoom_206": {}} if candidate == self.user else {}
+                ),
+            ):
+                reservation = GSRBooker.book_room(*args)
+
+        self.assertEqual(self.user, reservation.gsrbooking_set.get().user)
+
+        with mock.patch(
+            "gsr_booking.api_wrapper.PENN_LABS_AGH_ROOM_IDS", {172129}
+        ), mock.patch.object(
+            GSRBooker.PBW, "get_authorized_rooms", return_value={"GroupStudyRoom_334": {}}
+        ) as get_authorized_rooms, mock.patch.object(
+            GSRBooker, "get_seas_members"
+        ) as get_seas_members:
+            reservation = GSRBooker.book_room(args[0], 191384, "AGH 334", *args[3:])
+            self.assertIsNone(reservation.group_id)
+            self.assertEqual(self.group_user, reservation.gsrbooking_set.get().user)
+            get_authorized_rooms.assert_called_once_with(self.group_user)
+            get_seas_members.assert_not_called()
+
+            get_authorized_rooms.return_value = {"GroupStudyRoom_206": {}}
+            with self.assertRaisesMessage(APIError, "User not authorized for room AGH 334"):
+                GSRBooker.book_room(args[0], 191384, "AGH 334", *args[3:])
+
+    def test_agh_preflight_stops_after_first_candidate_with_enough_credit(self):
+        start = timezone.localtime()
+        candidates = [(self.user, timedelta(hours=4)), (self.group_user, timedelta(hours=1))]
+        with mock.patch.object(
+            GSRBooker, "get_seas_members", return_value=candidates
+        ), mock.patch.object(
+            GSRBooker.PBW, "get_authorized_rooms", return_value={"GroupStudyRoom_206": {}}
+        ) as check_permission:
+            members = GSRBooker.get_authorized_agh_members(
+                self.group, "AGH 206", start, start + timedelta(hours=1)
+            )
+        self.assertEqual([candidates[0]], members)
+        check_permission.assert_called_once_with(self.user, timeout=1)
+
+    def test_agh_rejects_requests_over_two_hours_before_provider_calls(self):
+        start = timezone.localtime()
+        end = start + timedelta(minutes=121)
+        with mock.patch.object(GSRBooker.PBW, "request") as request:
+            for group in (None, self.group):
+                with self.subTest(group=group):
+                    with self.assertRaisesMessage(
+                        APIError, "AGH bookings are limited to 120 minutes"
+                    ):
+                        GSRBooker.book_room(
+                            42437,
+                            172129,
+                            "AGH 206",
+                            start.strftime("%Y-%m-%dT%H:%M:%S%z"),
+                            end.strftime("%Y-%m-%dT%H:%M:%S%z"),
+                            self.user,
+                            group,
+                        )
+            request.assert_not_called()
+        self.assertFalse(Reservation.objects.exists())
+
+    def test_agh_group_shortfall_is_definite_despite_unverified_credits(self):
+        start = timezone.localtime().replace(hour=10, minute=0, second=0, microsecond=0)
+        candidates = [(self.user, timedelta(hours=2)), (self.group_user, timedelta(hours=1))]
+
+        def check_permission(candidate, timeout):
+            if candidate == self.group_user:
+                raise APIError("outage")
+            return {}
+
+        with mock.patch.object(
+            GSRBooker, "get_seas_members", return_value=candidates
+        ), mock.patch.object(
+            GSRBooker.PBW, "get_room_name", return_value="AGH 206"
+        ) as room_lookup, mock.patch.object(
+            GSRBooker.PBW, "get_authorized_rooms", side_effect=check_permission
+        ), mock.patch.object(
+            GSRBooker.PBW, "_reserve_room"
+        ) as reserve:
+            with self.assertRaisesMessage(APIError, "Not enough credits"):
+                GSRBooker.book_room(
+                    42437,
+                    172129,
+                    "AGH 206",
+                    start.isoformat(),
+                    (start + timedelta(hours=2)).isoformat(),
+                    self.user,
+                    self.group,
+                )
+            room_lookup.reset_mock()
+            with self.assertRaisesMessage(APIError, "must fit within one calendar day"):
+                GSRBooker.book_room(
+                    42437,
+                    172129,
+                    "AGH 206",
+                    start.replace(hour=23).isoformat(),
+                    (start + timedelta(days=1)).replace(hour=1).isoformat(),
+                    self.user,
+                    self.group,
+                )
+            room_lookup.assert_not_called()
+            reserve.assert_not_called()
+            self.assertFalse(Reservation.objects.exists())
+
+    def test_agh_preflight_caps_contributors_at_six(self):
+        start = timezone.localtime()
+        candidates = [(User(id=index), timedelta(minutes=30)) for index in range(1, 8)]
+        with mock.patch.object(
+            GSRBooker, "get_seas_members", return_value=candidates
+        ), mock.patch.object(GSRBooker.PBW, "get_authorized_rooms") as check_permission:
+            members = GSRBooker.get_authorized_agh_members(
+                self.group, "AGH 206", start, start + timedelta(hours=3, minutes=30)
+            )
+        self.assertEqual([], members)
+        check_permission.assert_not_called()
+
+    def test_agh_preflight_deadline_ignores_late_permission_result(self):
+        started = Event()
+        release = Event()
+        slots = BoundedSemaphore(1)
+
+        def check_permission(candidate, timeout):
+            started.set()
+            release.wait(2)
+            return {"GroupStudyRoom_206": {}}
+
+        start = timezone.localtime()
+        with mock.patch.object(
+            GSRBooker, "get_seas_members", return_value=[(self.user, timedelta(hours=4))]
+        ), mock.patch.object(
+            GSRBooker.PBW, "get_authorized_rooms", side_effect=check_permission
+        ), mock.patch(
+            "gsr_booking.api_wrapper.agh_preflight_slots", slots
+        ), mock.patch(
+            "gsr_booking.api_wrapper.AGH_PREFLIGHT_TIMEOUT", 0.25
+        ):
+            try:
+                with self.assertRaisesMessage(APIError, "Couldn't verify enough PennGroups access"):
+                    GSRBooker.get_authorized_agh_members(
+                        self.group, "AGH 206", start, start + timedelta(hours=1)
+                    )
+                self.assertTrue(started.is_set())
+                self.assertFalse(slots.acquire(blocking=False))
+            finally:
+                release.set()
+                if started.is_set():
+                    self.assertTrue(slots.acquire(timeout=2))
+
+    @mock.patch("gsr_booking.models.WhartonGSRBooker.is_wharton", return_value=False)
+    def test_agh_credits_use_requested_local_day(self, mock_is_wharton):
+        GroupMembership.objects.create(
+            user=self.user, group=self.group, accepted=True, is_seas=True
         )
+        today = timezone.localtime().replace(hour=0, minute=0, second=0, microsecond=0)
+        tomorrow = today + timedelta(days=1)
+        gsr = GSR.objects.get(gid=42437)
+        for start, end, is_cancelled in (
+            (today + timedelta(hours=10), today + timedelta(hours=12), False),
+            (tomorrow - timedelta(minutes=30), tomorrow + timedelta(minutes=30), False),
+            (tomorrow + timedelta(hours=10), tomorrow + timedelta(hours=11), True),
+        ):
+            GSRBooking.objects.create(
+                user=self.user,
+                gsr=gsr,
+                room_id=172129,
+                room_name="AGH 206",
+                start=start,
+                end=end,
+                is_cancelled=is_cancelled,
+            )
 
-        # Should return empty rooms list
-        self.assertIn("rooms", availability)
-        self.assertEqual(0, len(availability["rooms"]))
+        members = GSRBooker.get_seas_members(self.group, tomorrow + timedelta(hours=12))
+        self.assertEqual([(self.user, timedelta(hours=3, minutes=30))], members)
 
     def test_extract_room_number(self):
         """Test room number extraction from LibCal room names"""
@@ -867,9 +1036,21 @@ class TestBookingWrapper(TestCase):
         membership2.refresh_from_db()
         self.assertTrue(membership2.is_seas)
 
-        # Book a long duration to require multiple members' credits
-        start = timezone.localtime()
+        start = timezone.localtime().replace(hour=14, minute=0, second=0, microsecond=0)
         end = start + timedelta(hours=2)
+        gsr = GSR.objects.get(gid=42437)
+        # Each member already booked three hours, leaving one hour each.
+        for member in (self.user, self.group_user):
+            for hours_earlier in (6, 4):
+                booking_start = start - timedelta(hours=hours_earlier)
+                GSRBooking.objects.create(
+                    user=member,
+                    gsr=gsr,
+                    room_id=172129,
+                    room_name="AGH 206",
+                    start=booking_start,
+                    end=booking_start + timedelta(minutes=90),
+                )
 
         reservation = GSRBooker.book_room(
             42437,
@@ -883,7 +1064,7 @@ class TestBookingWrapper(TestCase):
 
         # Verify multiple bookings were created (one per member's credit)
         bookings = list(reservation.gsrbooking_set.all())
-        self.assertGreater(len(bookings), 0)
+        self.assertEqual(len(bookings), 2)
 
         # Verify bookings are continuous
         bookings.sort(key=lambda x: x.start)
