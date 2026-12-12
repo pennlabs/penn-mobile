@@ -28,3 +28,6 @@ backend/dump.rdb
 
 # Secrets
 **/.env*
+
+# Fitted fitness occupancy models (retrain with manage.py train_fitness_model)
+backend/penndata/ml/artifacts/*.joblib
